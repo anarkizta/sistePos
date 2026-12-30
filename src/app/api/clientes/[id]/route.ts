@@ -3,32 +3,68 @@ import prisma from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import { cookies } from "next/headers";
 import { AuthError, assertHasPermission, getSessionContextById } from "@/lib/auth";
-import { auditValue, createAuditEvent, diffFields } from "@/lib/audit";
+import { createAuditEvent, diffFields } from "@/lib/audit";
+import { dec, money, type DecimalValue } from "@/lib/sale-service";
 
 type Params = { params: Promise<{ id: string }> };
 
-// GET /api/clientes/[id]
+async function getSession() {
+  const cookieStore = await cookies();
+  const sessionId = Number(cookieStore.get("sp_session_id")?.value ?? "");
+  return getSessionContextById(sessionId);
+}
+
+function parseOptionalMoney(value: unknown): Prisma.Decimal | null {
+  if (value === undefined || value === null || String(value).trim() === "") return null;
+  return money(value as DecimalValue);
+}
+
+function parseCustomerId(id: string) {
+  const customerId = Number(id);
+  return Number.isFinite(customerId) ? customerId : null;
+}
+
+// GET /api/clientes/[id] — ficha + perfil fiscal + libro de crédito.
 export async function GET(_req: Request, { params }: Params) {
   const { id } = await params;
-  const customerId = Number(id);
-  if (!Number.isFinite(customerId)) {
+  const customerId = parseCustomerId(id);
+  if (customerId === null) {
     return NextResponse.json({ error: "ID inválido" }, { status: 400 });
   }
 
   try {
-    const cookieStore = await cookies();
-    const raw = cookieStore.get("sp_session_id")?.value ?? "";
-    const sessionId = Number(raw);
-    const session = await getSessionContextById(sessionId);
+    const session = await getSession();
     await assertHasPermission(session.userId, "cliente_consultar");
 
     const customer = await prisma.customer.findUnique({
       where: { id: customerId },
+      include: {
+        fiscalProfile: true,
+        creditEntries: {
+          orderBy: { id: "desc" },
+          include: {
+            sale: { select: { id: true, folio: true, totalAmount: true, status: true } },
+            appliedSale: {
+              select: { id: true, folio: true, totalAmount: true, status: true },
+            },
+          },
+        },
+      },
     });
     if (!customer) {
       return NextResponse.json({ error: "Cliente no encontrado" }, { status: 404 });
     }
-    return NextResponse.json(customer);
+
+    const balance = customer.creditEntries.reduce(
+      (sum, entry) => sum.plus(dec(entry.amount)),
+      dec(0),
+    );
+
+    return NextResponse.json({
+      ...customer,
+      balance: money(balance).toFixed(2),
+      credit: money(balance).toFixed(2),
+    });
   } catch (error) {
     console.error(`Error en GET /api/clientes/${id}:`, error);
     if (error instanceof AuthError) {
@@ -41,19 +77,16 @@ export async function GET(_req: Request, { params }: Params) {
   }
 }
 
-// PUT /api/clientes/[id]
+// PUT /api/clientes/[id] — datos y límite; el saldo NO se edita como campo libre.
 export async function PUT(req: Request, { params }: Params) {
   const { id } = await params;
-  const customerId = Number(id);
-  if (!Number.isFinite(customerId)) {
+  const customerId = parseCustomerId(id);
+  if (customerId === null) {
     return NextResponse.json({ error: "ID inválido" }, { status: 400 });
   }
 
   try {
-    const cookieStore = await cookies();
-    const raw = cookieStore.get("sp_session_id")?.value ?? "";
-    const sessionId = Number(raw);
-    const session = await getSessionContextById(sessionId);
+    const session = await getSession();
     await assertHasPermission(session.userId, "cliente_gestionar");
 
     const data = await req.json();
@@ -61,10 +94,18 @@ export async function PUT(req: Request, { params }: Params) {
       return NextResponse.json({ error: "El nombre es obligatorio" }, { status: 400 });
     }
 
-    const before = await prisma.customer.findUnique({ where: { id: customerId } });
+    const before = await prisma.customer.findUnique({
+      where: { id: customerId },
+      include: { fiscalProfile: true },
+    });
     if (!before) {
       return NextResponse.json({ error: "Cliente no encontrado" }, { status: 404 });
     }
+
+    const fiscal =
+      data?.fiscalProfile && typeof data.fiscalProfile === "object"
+        ? (data.fiscalProfile as Record<string, unknown>)
+        : null;
 
     const customer = await prisma.customer.update({
       where: { id: customerId },
@@ -73,11 +114,39 @@ export async function PUT(req: Request, { params }: Params) {
         rut: data.rut ? String(data.rut).trim() : null,
         email: data.email ? String(data.email).trim() : null,
         phone: data.phone ? String(data.phone).trim() : null,
-        credit:
-          data.credit !== undefined && data.credit !== null && String(data.credit).trim() !== ""
-            ? Number.parseFloat(String(data.credit))
-            : 0,
+        creditLimit: parseOptionalMoney(data.creditLimit),
+        ...(fiscal
+          ? {
+              fiscalProfile: {
+                upsert: {
+                  create: {
+                    rut: fiscal.rut ? String(fiscal.rut).trim() : null,
+                    legalName: fiscal.legalName ? String(fiscal.legalName).trim() : null,
+                    businessSector: fiscal.businessSector
+                      ? String(fiscal.businessSector).trim()
+                      : null,
+                    address: fiscal.address ? String(fiscal.address).trim() : null,
+                    commune: fiscal.commune ? String(fiscal.commune).trim() : null,
+                    city: fiscal.city ? String(fiscal.city).trim() : null,
+                    email: fiscal.email ? String(fiscal.email).trim() : null,
+                  },
+                  update: {
+                    rut: fiscal.rut ? String(fiscal.rut).trim() : null,
+                    legalName: fiscal.legalName ? String(fiscal.legalName).trim() : null,
+                    businessSector: fiscal.businessSector
+                      ? String(fiscal.businessSector).trim()
+                      : null,
+                    address: fiscal.address ? String(fiscal.address).trim() : null,
+                    commune: fiscal.commune ? String(fiscal.commune).trim() : null,
+                    city: fiscal.city ? String(fiscal.city).trim() : null,
+                    email: fiscal.email ? String(fiscal.email).trim() : null,
+                  },
+                },
+              },
+            }
+          : {}),
       },
+      include: { fiscalProfile: true },
     });
 
     const beforeRec: Record<string, unknown> = {
@@ -85,18 +154,18 @@ export async function PUT(req: Request, { params }: Params) {
       rut: before.rut,
       email: before.email,
       phone: before.phone,
-      credit: before.credit,
+      creditLimit: before.creditLimit ? String(before.creditLimit) : null,
     };
     const afterRec: Record<string, unknown> = {
       name: customer.name,
       rut: customer.rut,
       email: customer.email,
       phone: customer.phone,
-      credit: customer.credit,
+      creditLimit: customer.creditLimit ? String(customer.creditLimit) : null,
     };
     const fields = diffFields(
       "customer",
-      ["name", "rut", "email", "phone", "credit"],
+      ["name", "rut", "email", "phone", "creditLimit"],
       beforeRec,
       afterRec,
     );
@@ -107,22 +176,7 @@ export async function PUT(req: Request, { params }: Params) {
       entityType: "customer",
       entityId: customer.id,
       message: `Edicion cliente id=${customer.id}`,
-      dataJson: {
-        before: {
-          name: auditValue(before.name),
-          rut: auditValue(before.rut),
-          email: auditValue(before.email),
-          phone: auditValue(before.phone),
-          credit: auditValue(before.credit),
-        },
-        after: {
-          name: auditValue(customer.name),
-          rut: auditValue(customer.rut),
-          email: auditValue(customer.email),
-          phone: auditValue(customer.phone),
-          credit: auditValue(customer.credit),
-        },
-      } as Prisma.InputJsonValue,
+      dataJson: { before: beforeRec, after: afterRec } as Prisma.InputJsonValue,
       fields: fields.length > 0 ? fields : undefined,
     });
 
@@ -150,19 +204,16 @@ export async function PUT(req: Request, { params }: Params) {
   }
 }
 
-// DELETE /api/clientes/[id]
+// DELETE /api/clientes/[id] — bloqueado si el cliente tiene libro o ventas.
 export async function DELETE(_req: Request, { params }: Params) {
   const { id } = await params;
-  const customerId = Number(id);
-  if (!Number.isFinite(customerId)) {
+  const customerId = parseCustomerId(id);
+  if (customerId === null) {
     return NextResponse.json({ error: "ID inválido" }, { status: 400 });
   }
 
   try {
-    const cookieStore = await cookies();
-    const raw = cookieStore.get("sp_session_id")?.value ?? "";
-    const sessionId = Number(raw);
-    const session = await getSessionContextById(sessionId);
+    const session = await getSession();
     await assertHasPermission(session.userId, "cliente_gestionar");
 
     const before = await prisma.customer.findUnique({ where: { id: customerId } });
@@ -170,9 +221,23 @@ export async function DELETE(_req: Request, { params }: Params) {
       return NextResponse.json({ error: "Cliente no encontrado" }, { status: 404 });
     }
 
-    await prisma.customer.delete({
-      where: { id: customerId },
-    });
+    const [entryCount, saleCount] = await Promise.all([
+      prisma.creditLedgerEntry.count({ where: { customerId } }),
+      prisma.sale.count({ where: { customerId } }),
+    ]);
+    if (entryCount > 0 || saleCount > 0) {
+      return NextResponse.json(
+        {
+          error:
+            "No se puede eliminar un cliente con movimientos de crédito o ventas asociadas",
+          creditEntries: entryCount,
+          sales: saleCount,
+        },
+        { status: 409 },
+      );
+    }
+
+    await prisma.customer.delete({ where: { id: customerId } });
 
     await createAuditEvent({
       actorUserId: session.userId,
@@ -186,13 +251,15 @@ export async function DELETE(_req: Request, { params }: Params) {
           rut: before.rut,
           email: before.email,
           phone: before.phone,
-          credit: String(before.credit),
         },
       } as Prisma.InputJsonValue,
       fields: [
         { fieldPath: "customer.name", oldValue: String(before.name), newValue: null },
-        { fieldPath: "customer.rut", oldValue: before.rut ? String(before.rut) : null, newValue: null },
-        { fieldPath: "customer.credit", oldValue: String(before.credit), newValue: null },
+        {
+          fieldPath: "customer.rut",
+          oldValue: before.rut ? String(before.rut) : null,
+          newValue: null,
+        },
       ],
     });
 

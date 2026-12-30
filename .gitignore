@@ -44,3 +44,6 @@ next-env.d.ts
 
 # local prompts
 /Prompt/
+
+# credenciales locales (no subir nunca)
+/credenciales/

@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
-import { Prisma } from "@prisma/client";
 import { cookies } from "next/headers";
 import {
   AuthError,
@@ -8,9 +7,11 @@ import {
   getEffectivePermissionCodes,
   getSessionContextById,
 } from "@/lib/auth";
-import { createAuditEvent } from "@/lib/audit";
 import { assertStoreAccess } from "@/lib/store-access";
 import { computeShiftArqueoTotals } from "@/lib/shift-arqueo";
+import { createTxAudit, money } from "@/lib/sale-service";
+import { isSmtpConfigured, sendCorteEmail } from "@/lib/mailer";
+import { formatCorteText } from "@/lib/ticket-format";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -78,56 +79,66 @@ export async function PATCH(request: Request, { params }: Params) {
     /** Contado en caja vs efectivo esperado (apertura + ventas en efectivo). */
     const difference = closingCashAmount - expectedCashInDrawer;
 
-    const updated = await prisma.shift.update({
-      where: { id: shiftId },
-      data: {
-        status: "CLOSED",
-        closedAt: now,
-        closingCashAmount,
-      },
-      include: {
-        user: { select: { id: true, username: true, displayName: true } },
-        terminal: { select: { id: true, code: true, name: true } },
-        store: { select: { id: true, code: true, name: true } },
-      },
+    const counted = money(closingCashAmount);
+    const expected = money(expectedCashInDrawer);
+    const diff = money(counted.minus(expected));
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const row = await tx.shift.update({
+        where: { id: shiftId },
+        data: {
+          status: "CLOSED",
+          closedAt: now,
+          closingCashAmount: counted,
+          expectedCash: expected,
+          countedCash: counted,
+          differenceCash: diff,
+          closedByUserId: session.userId,
+        },
+        include: {
+          user: { select: { id: true, username: true, displayName: true } },
+          terminal: { select: { id: true, code: true, name: true } },
+          store: { select: { id: true, code: true, name: true } },
+        },
+      });
+
+      await tx.authSession.updateMany({
+        where: { shiftId },
+        data: { shiftId: null },
+      });
+
+      await createTxAudit(tx, {
+        actorUserId: session.userId,
+        shiftId: row.id,
+        action: "turno_cerrar",
+        entityType: "shift",
+        entityId: row.id,
+        message: `Cierre turno id=${row.id} diferencia_arqueo=${diff.toFixed(2)}`,
+        dataJson: {
+          shiftOwnerUserId: shift.userId,
+          closedByUserId: session.userId,
+          supervisorClose: !isOwner,
+          openingCashAmount: String(shift.openingCashAmount),
+          salesCash: arqueo.salesCash.toFixed(2),
+          salesCard: arqueo.salesCard.toFixed(2),
+          salesTransfer: arqueo.salesTransfer.toFixed(2),
+          salesVale: arqueo.salesVale.toFixed(2),
+          salesCredit: arqueo.salesCredit.toFixed(2),
+          cashMovementsNet: arqueo.cashMovementsNet.toFixed(2),
+          expectedCashInDrawer: expected.toFixed(2),
+          closingCashAmount: counted.toFixed(2),
+          differenceArqueo: diff.toFixed(2),
+        },
+      });
+      return row;
     });
 
-    await prisma.authSession.updateMany({
-      where: { shiftId },
-      data: { shiftId: null },
-    });
-
-    await createAuditEvent({
-      actorUserId: session.userId,
-      shiftId: updated.id,
-      action: "turno_cerrar",
-      entityType: "shift",
-      entityId: updated.id,
-      message: `Cierre turno id=${updated.id} diferencia_arqueo=${difference.toFixed(2)}`,
-      dataJson: {
-        shiftOwnerUserId: shift.userId,
-        closedByUserId: session.userId,
-        supervisorClose: !isOwner,
-        openingCashAmount: String(shift.openingCashAmount),
-        salesCash: String(arqueo.salesCash),
-        salesCard: String(arqueo.salesCard),
-        expectedCashInDrawer: String(expectedCashInDrawer),
-        closingCashAmount: String(closingCashAmount),
-        differenceArqueo: String(difference),
-      } as Prisma.InputJsonValue,
-      fields: [
-        {
-          fieldPath: "shift.status",
-          oldValue: "OPEN",
-          newValue: "CLOSED",
-        },
-        {
-          fieldPath: "shift.closingCashAmount",
-          oldValue: null,
-          newValue: String(closingCashAmount),
-        },
-      ],
-    });
+    if (isSmtpConfigured()) {
+      void sendCorteEmail({
+        subject: `Corte de turno #${updated.id}`,
+        text: formatCorteText(updated, arqueo, 48),
+      }).catch(() => undefined);
+    }
 
     return NextResponse.json({
       shift: updated,
@@ -136,6 +147,10 @@ export async function PATCH(request: Request, { params }: Params) {
         salesCash: arqueo.salesCash,
         salesCard: arqueo.salesCard,
         salesTotal: arqueo.salesTotal,
+        salesTransfer: arqueo.salesTransfer,
+        salesVale: arqueo.salesVale,
+        salesCredit: arqueo.salesCredit,
+        cashMovementsNet: arqueo.cashMovementsNet,
         expectedCashInDrawer,
         closingCashAmount,
         difference,

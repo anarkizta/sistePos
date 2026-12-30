@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
-import { Plus, Search, Edit2, Trash2, Package, X, AlertTriangle } from "lucide-react";
+import { Plus, Search, Edit2, Trash2, Package, X, AlertTriangle, Upload } from "lucide-react";
 import PermissionPrompt from "@/components/PermissionPrompt";
 
 type Product = {
@@ -10,21 +10,30 @@ type Product = {
   name: string;
   price: string;
   stock: number;
+  type?: string;
+  categoryId?: number | null;
+  category?: { id: number; code: string; name: string } | null;
 };
+
+type Category = { id: number; code: string; name: string; isActive: boolean };
 
 type FormData = {
   name: string;
   barcode: string;
   price: string;
   stock: string;
+  categoryId: string;
+  type: string;
 };
 
-const emptyForm: FormData = { name: "", barcode: "", price: "", stock: "0" };
+const emptyForm: FormData = { name: "", barcode: "", price: "", stock: "0", categoryId: "", type: "PIEZA" };
 
 export default function ProductosPage() {
   const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<string>("");
 
   // Modal
   const [showModal, setShowModal] = useState(false);
@@ -44,6 +53,11 @@ export default function ProductosPage() {
     null,
   );
   const [authorizationId, setAuthorizationId] = useState<number | null>(null);
+  const [importCsv, setImportCsv] = useState("");
+  const [importPreview, setImportPreview] = useState<Record<string, unknown> | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [importSummary, setImportSummary] = useState("");
 
   // ─── Fetch ───────────────────────────────────────────────────────────────
   const fetchProducts = async () => {
@@ -60,18 +74,44 @@ export default function ProductosPage() {
     }
   };
 
-  useEffect(() => { fetchProducts(); }, []);
+  const fetchCategories = async () => {
+    try {
+      const res = await fetch("/api/categorias");
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = (data as Category[]).filter((c) => c.isActive);
+      setCategories(list);
+    } catch {
+      setCategories([]);
+    }
+  };
+
+  useEffect(() => {
+    fetchProducts();
+    fetchCategories();
+  }, []);
 
   // ─── Búsqueda local ───────────────────────────────────────────────────────
   const filteredProducts = useMemo(() => {
-    if (!searchQuery.trim()) return products;
+    let base = products;
+    if (categoryFilter) {
+      if (categoryFilter === "__none__") {
+        base = base.filter((p) => !p.categoryId);
+      } else {
+        const cid = Number(categoryFilter);
+        if (Number.isFinite(cid)) {
+          base = base.filter((p) => Number(p.categoryId ?? 0) === cid);
+        }
+      }
+    }
+    if (!searchQuery.trim()) return base;
     const q = searchQuery.toLowerCase();
-    return products.filter(
+    return base.filter(
       (p) =>
         p.name.toLowerCase().includes(q) ||
         (p.barcode ?? "").toLowerCase().includes(q)
     );
-  }, [products, searchQuery]);
+  }, [products, searchQuery, categoryFilter]);
 
   // ─── Abrir modal ─────────────────────────────────────────────────────────
   const openCreate = () => {
@@ -88,6 +128,8 @@ export default function ProductosPage() {
       barcode: product.barcode ?? "",
       price: product.price,
       stock: String(product.stock),
+      categoryId: product.categoryId ? String(product.categoryId) : "",
+        type: product.type ?? "PIEZA",
     });
     setFormError("");
     setShowModal(true);
@@ -101,6 +143,68 @@ export default function ProductosPage() {
   };
 
   // ─── Guardar (crear o editar) ─────────────────────────────────────────────
+  // ─── Importación CSV de productos ───
+  const onImportFile = async (file: File) => {
+    setImportError("");
+    setImportSummary("");
+    setImportPreview(null);
+    try {
+      setImportCsv(await file.text());
+    } catch {
+      setImportError("No se pudo leer el archivo seleccionado.");
+    }
+  };
+
+  const importPayload = async (confirm: boolean) => {
+    if (!importCsv.trim()) {
+      setImportError("Selecciona primero un archivo CSV.");
+      return null;
+    }
+    setImportBusy(true);
+    setImportError("");
+    try {
+      const res = await fetch("/api/productos/importar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(confirm ? { csv: importCsv, confirm: true } : { csv: importCsv }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === "string" ? data.error : "Error en la importación");
+      }
+      return data;
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const runImportPreview = async () => {
+    try {
+      const data = await importPayload(false);
+      if (data) setImportPreview(data);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Error en la vista previa");
+    }
+  };
+
+  const runImportConfirm = async () => {
+    try {
+      const data = await importPayload(true);
+      if (!data) return;
+      const created = typeof data.creados === "number" ? data.creados : 0;
+      const updated = typeof data.actualizados === "number" ? data.actualizados : 0;
+      const errors = Array.isArray(data.errores) ? data.errores.length : 0;
+      setImportSummary(
+        `Importación lista: ${created} creados, ${updated} actualizados, ${errors} con error.`
+      );
+      setImportPreview(data);
+      setImportCsv("");
+      await fetchProducts();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Error al importar");
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
@@ -115,7 +219,10 @@ export default function ProductosPage() {
       const res = await fetch(url, {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({
+          ...formData,
+          categoryId: formData.categoryId ? Number(formData.categoryId) : null,
+        }),
       });
 
       if (!res.ok) {
@@ -183,19 +290,79 @@ export default function ProductosPage() {
         </button>
       </div>
 
+      {/* Importación CSV de productos */}
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-slate-800 flex items-center gap-2">
+            <Upload className="w-5 h-5" /> Importar productos (CSV)
+          </span>
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            disabled={importBusy}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void onImportFile(f);
+            }}
+            className="text-sm text-slate-600"
+          />
+          <button
+            type="button"
+            disabled={importBusy || !importCsv.trim()}
+            onClick={() => void runImportPreview()}
+            className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+          >
+            Vista previa
+          </button>
+          <button
+            type="button"
+            disabled={importBusy || !importCsv.trim()}
+            onClick={() => void runImportConfirm()}
+            className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+          >
+            Confirmar importación
+          </button>
+        </div>
+        <p className="text-xs text-slate-500">
+          Columnas: Código, Descripción, Precio Venta, Precio Costo, Precio Mayoreo, Existencia, Inv. Mínimo, Departamento, Tipo de venta.
+        </p>
+        {importError && <p className="text-sm text-red-600">{importError}</p>}
+        {importSummary && <p className="text-sm text-emerald-600">{importSummary}</p>}
+        {importPreview && (
+          <pre className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 overflow-auto max-h-48 whitespace-pre-wrap">
+            {JSON.stringify(importPreview, null, 2)}
+          </pre>
+        )}
+      </div>
+
       {/* Tabla */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex-1 flex flex-col">
         {/* Buscador */}
         <div className="p-4 border-b border-slate-200 bg-slate-50/50">
-          <div className="relative max-w-sm">
-            <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar por nombre o código..."
-              className="w-full pl-9 pr-4 py-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-            />
+          <div className="flex flex-col sm:flex-row gap-3 sm:items-center sm:justify-between">
+            <div className="relative max-w-sm w-full">
+              <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Buscar por nombre o código..."
+                className="w-full pl-9 pr-4 py-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+              />
+            </div>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+            >
+              <option value="">Todas las categorías</option>
+              <option value="__none__">Sin categoría</option>
+              {categories.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
@@ -205,6 +372,7 @@ export default function ProductosPage() {
               <tr className="bg-slate-50 text-slate-500 text-sm border-b border-slate-200">
                 <th className="p-4 font-medium">Código</th>
                 <th className="p-4 font-medium">Nombre</th>
+                <th className="p-4 font-medium">Categoría</th>
                 <th className="p-4 font-medium">Precio</th>
                 <th className="p-4 font-medium">Stock</th>
                 <th className="p-4 font-medium text-right">Acciones</th>
@@ -213,13 +381,13 @@ export default function ProductosPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-slate-500">
+                  <td colSpan={6} className="p-8 text-center text-slate-500">
                     Cargando productos...
                   </td>
                 </tr>
               ) : filteredProducts.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-slate-500">
+                  <td colSpan={6} className="p-8 text-center text-slate-500">
                     {searchQuery ? "No se encontraron productos con ese criterio." : "No hay productos registrados."}
                   </td>
                 </tr>
@@ -228,6 +396,15 @@ export default function ProductosPage() {
                   <tr key={product.id} className="hover:bg-slate-50 transition-colors">
                     <td className="p-4 text-slate-500 font-mono text-sm">{product.barcode || "—"}</td>
                     <td className="p-4 font-medium text-slate-800">{product.name}</td>
+                    <td className="p-4 text-slate-600">
+                      {product.category ? (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-700">
+                          {product.category.name}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
                     <td className="p-4 text-blue-600 font-semibold">${Number(product.price).toLocaleString("es-CL")}</td>
                     <td className="p-4">
                       <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${product.stock <= 5 ? "bg-red-100 text-red-700" : "bg-green-100 text-green-700"}`}>
@@ -330,7 +507,40 @@ export default function ProductosPage() {
                 </div>
               </div>
 
-              <div className="pt-4 flex gap-3 justify-end">
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Categoría</label>
+                <select
+                  value={formData.categoryId}
+                  onChange={(e) => setFormData({ ...formData, categoryId: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white"
+                >
+                  <option value="">Sin categoría</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      {c.name} ({c.code})
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-slate-500 mt-1">
+                  Las categorías se gestionan en <span className="font-medium">Categorías</span>.
+                </p>
+              </div>
+
+                        <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Tipo</label>
+            <select
+              value={formData.type}
+              onChange={(e) => setFormData({ ...formData, type: e.target.value })}
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none bg-white"
+            >
+              <option value="PIEZA">Pieza</option>
+              <option value="PAQUETE">Paquete</option>
+              <option value="GRANEL">Granel / peso</option>
+              <option value="SERVICIO">Servicio</option>
+            </select>
+          </div>
+
+<div className="pt-4 flex gap-3 justify-end">
                 <button
                   type="button"
                   onClick={closeModal}

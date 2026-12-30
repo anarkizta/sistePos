@@ -7,7 +7,11 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "postinstall": "prisma generate"
+    "agent": "node agent/caja-agent.mjs",
+    "postinstall": "prisma generate",
+    "backup": "node scripts/backup.mjs",
+    "restore": "node scripts/restore.mjs",
+    "test": "vitest run"
   },
   "prisma": {
     "seed": "node prisma/seed.js"
@@ -19,6 +23,7 @@
     "lucide-react": "^0.577.0",
     "mariadb": "^3.5.2",
     "next": "16.1.7",
+    "nodemailer": "^10.6.8",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "sweetalert2": "^11.26.23"
@@ -27,12 +32,14 @@
     "@tailwindcss/postcss": "^4",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^20",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.1.7",
     "prisma": "^7.5.0",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^3.2.7"
   }
 }

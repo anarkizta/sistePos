@@ -31,6 +31,79 @@ enum ShiftStatus {
 enum PaymentMethod {
   EFECTIVO
   TARJETA
+  TRANSFERENCIA
+  VALE
+  CREDITO
+}
+
+enum ProductType {
+  PIEZA
+  PAQUETE
+  GRANEL
+  SERVICIO
+}
+
+enum PriceRuleType {
+  NORMAL
+  MAYOREO
+  PROMOTION
+}
+
+enum SaleStatus {
+  OPEN
+  COMPLETED
+  CREDIT
+  PARTIALLY_RETURNED
+  RETURNED
+  CANCELLED
+}
+
+enum SaleSource {
+  ONLINE
+  OFFLINE
+}
+
+enum CashMovementType {
+  ENTRADA
+  SALIDA
+}
+
+enum InventoryMovementType {
+  COMPRA
+  VENTA
+  DEVOLUCION
+  AJUSTE
+  MERMA
+  TRASPASO_ENTRADA
+  TRASPASO_SALIDA
+  APERTURA
+}
+
+enum CreditLedgerType {
+  CARGO
+  ABONO
+  AJUSTE
+  REVERSA
+}
+
+enum RefundMethod {
+  EFECTIVO
+  TARJETA
+  TRANSFERENCIA
+  VALE
+}
+
+enum FiscalDocumentType {
+  BOLETA
+  FACTURA
+  NOTA_CREDITO
+}
+
+enum FiscalDocumentStatus {
+  PENDING
+  ISSUED
+  REJECTED
+  CANCELLED
 }
 
 enum AuthorizationStatus {
@@ -46,43 +119,267 @@ enum AuditResult {
 }
 
 model Customer {
-  id        Int      @id @default(autoincrement())
-  rut       String?  @unique(map: "Customer_rut_key")
-  name      String
-  email     String?
-  phone     String?
-  credit    Decimal  @default(0.00) @db.Decimal(10, 2)
-  createdAt DateTime @default(now())
+  id           Int       @id @default(autoincrement())
+  businessId   Int?
+  rut          String?   @unique(map: "Customer_rut_key")
+  name         String
+  email        String?
+  phone        String?
+  // Campo legacy temporal: el saldo definitivo se deriva de CreditLedgerEntry.
+  credit       Decimal   @default(0.00) @db.Decimal(10, 2)
+  creditLimit  Decimal?  @db.Decimal(12, 2)
+  createdAt    DateTime  @default(now())
 
+  business    Business?              @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  fiscalProfile CustomerFiscalProfile?
+  sales       Sale[]
+  creditEntries CreditLedgerEntry[]
+
+  @@index([businessId], map: "Customer_businessId_idx")
   @@map("customer")
 }
 
+model CustomerFiscalProfile {
+  id             Int      @id @default(autoincrement())
+  customerId     Int      @unique(map: "CustomerFiscalProfile_customerId_key")
+  rut            String?  @db.VarChar(20)
+  legalName      String?  @db.VarChar(160)
+  businessSector String?  @db.VarChar(160)
+  address        String?  @db.VarChar(255)
+  commune        String?  @db.VarChar(120)
+  city           String?  @db.VarChar(120)
+  email          String?  @db.VarChar(160)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_fiscal_profile")
+}
+
+model CreditLedgerEntry {
+  id              Int              @id @default(autoincrement())
+  businessId      Int?
+  customerId      Int
+  type            CreditLedgerType
+  // Signo: cargo positivo, abono/reversa negativo.
+  amount          Decimal          @db.Decimal(12, 2)
+  balanceAfter    Decimal          @db.Decimal(12, 2)
+  saleId          Int?
+  appliedSaleId   Int?
+  clientMutationId String? @unique @db.VarChar(80)
+  createdByUserId Int?
+  notes           String?          @db.VarChar(255)
+  createdAt       DateTime         @default(now())
+
+  business  Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  customer  Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  sale      Sale?     @relation("CreditChargeSale", fields: [saleId], references: [id], onDelete: SetNull)
+  appliedSale Sale?   @relation("CreditAppliedSale", fields: [appliedSaleId], references: [id], onDelete: SetNull)
+  createdBy User?     @relation("CreditCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  cashMovements CashMovement[]
+
+  @@index([customerId, createdAt], map: "CreditLedgerEntry_customer_created_idx")
+  @@index([businessId, customerId], map: "CreditLedgerEntry_business_customer_idx")
+  @@map("credit_ledger_entry")
+}
+
 model Product {
-  id          Int      @id @default(autoincrement())
-  barcode     String?  @unique(map: "Product_barcode_key")
+  id          Int         @id @default(autoincrement())
+  businessId  Int?
+  barcode     String?     @unique(map: "Product_barcode_key")
   name        String
   description String?
-  price       Decimal  @db.Decimal(10, 2)
-  stock       Int      @default(0)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  // Campos legacy temporales: precio y stock definitivos viven en StoreProduct.
+  price       Decimal     @db.Decimal(10, 2)
+  stock       Int         @default(0)
+  categoryId  Int?
+  unitId      Int?
+  supplierId  Int?
+  type        ProductType @default(PIEZA)
+  taxExempt   Boolean     @default(false)
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
 
+  business     Business?       @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  category     Category?       @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  unit         UnitOfMeasure?  @relation(fields: [unitId], references: [id], onDelete: SetNull)
+  supplier     Supplier?       @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  storeProducts StoreProduct[]
+  priceTiers   PriceTier[]
+  saleItems    SaleItem[]
+  saleReturnItems SaleReturnItem[]
+  inventoryMovements InventoryMovement[]
+
+  @@index([businessId], map: "Product_businessId_idx")
+  @@index([categoryId], map: "Product_categoryId_idx")
+  @@index([supplierId], map: "Product_supplierId_idx")
   @@map("product")
 }
 
-model Store {
+model StoreProduct {
+  id            Int       @id @default(autoincrement())
+  storeId       Int
+  productId     Int
+  salePrice     Decimal   @db.Decimal(12, 2)
+  wholesalePrice Decimal? @db.Decimal(12, 2)
+  costAverage   Decimal   @default(0.00) @db.Decimal(12, 2)
+  costLast      Decimal   @default(0.00) @db.Decimal(12, 2)
+  stockQuantity Decimal   @default(0.000) @db.Decimal(14, 3)
+  minStock      Decimal?  @db.Decimal(14, 3)
+  maxStockRef   Decimal?  @db.Decimal(14, 3)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  store   Store    @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  product Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  saleItems SaleItem[]
+  inventoryMovements InventoryMovement[]
+
+  @@unique([storeId, productId], map: "StoreProduct_store_product_key")
+  @@index([productId], map: "StoreProduct_productId_idx")
+  @@map("store_product")
+}
+
+model PriceTier {
+  id          Int       @id @default(autoincrement())
+  businessId  Int?
+  storeId     Int?
+  productId   Int
+  minQty      Decimal   @db.Decimal(14, 3)
+  maxQty      Decimal?  @db.Decimal(14, 3)
+  price       Decimal   @db.Decimal(12, 2)
+  priority    Int       @default(0)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  business Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store    Store?    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product  Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, storeId, isActive], map: "PriceTier_product_store_active_idx")
+  @@map("price_tier")
+}
+
+model UnitOfMeasure {
+  id         Int     @id @default(autoincrement())
+  businessId Int?
+  code       String  @db.VarChar(30)
+  name       String  @db.VarChar(80)
+  isActive   Boolean @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  business Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  products Product[]
+
+  @@unique([businessId, code], map: "UnitOfMeasure_business_code_key")
+  @@map("unit_of_measure")
+}
+
+model Supplier {
+  id             Int     @id @default(autoincrement())
+  businessId     Int?
+  code           String? @db.VarChar(40)
+  name           String  @db.VarChar(160)
+  contactName    String? @db.VarChar(120)
+  phone          String? @db.VarChar(60)
+  email          String? @db.VarChar(160)
+  address        String? @db.VarChar(255)
+  isActive       Boolean @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  business Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  products Product[]
+
+  @@index([businessId], map: "Supplier_businessId_idx")
+  @@map("supplier")
+}
+
+model Category {
+  id         Int      @id @default(autoincrement())
+  businessId Int?
+  code       String   @unique(map: "Category_code_key") @db.VarChar(40)
+  name       String   @db.VarChar(120)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  business Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  products Product[]
+
+  @@index([businessId], map: "Category_businessId_idx")
+  @@map("category")
+}
+
+model Business {
   id        Int      @id @default(autoincrement())
-  code      String   @unique(map: "Store_code_key") @db.VarChar(30)
-  name      String   @db.VarChar(120)
+  code      String   @unique(map: "Business_code_key") @db.VarChar(30)
+  name      String   @db.VarChar(160)
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  stores    Store[]
+  products  Product[]
+  categories Category[]
+  units     UnitOfMeasure[]
+  suppliers Supplier[]
+  customers Customer[]
+  businessUsers BusinessUser[]
+  shifts    Shift[]
+  sales     Sale[]
+  cashMovements CashMovement[]
+  inventoryMovements InventoryMovement[]
+  creditEntries CreditLedgerEntry[]
+  fiscalDocuments FiscalDocument[]
+  priceTiers PriceTier[]
+  saleReturns SaleReturn[]
+
+  @@map("business")
+}
+
+model BusinessUser {
+  businessId Int
+  userId     Int
+  isActive   Boolean @default(true)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@id([businessId, userId])
+  @@index([userId], map: "BusinessUser_userId_idx")
+  @@map("business_user")
+}
+
+model Store {
+  id         Int      @id @default(autoincrement())
+  businessId Int?
+  code       String   @unique(map: "Store_code_key") @db.VarChar(30)
+  name       String   @db.VarChar(120)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  business   Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
   terminals  Terminal[]
   storeUsers StoreUser[]
   shifts     Shift[]
   sessions   AuthSession[]
+  storeProducts StoreProduct[]
+  priceTiers PriceTier[]
+  sales      Sale[]
+  cashMovements CashMovement[]
+  inventoryMovements InventoryMovement[]
+  fiscalDocuments FiscalDocument[]
+  saleReturns SaleReturn[]
 
+  @@index([businessId], map: "Store_businessId_idx")
   @@map("store")
 }
 
@@ -100,6 +397,8 @@ model Terminal {
   sessions AuthSession[]
   shifts   Shift[]
   loginAttempts LoginAttempt[]
+  sales    Sale[]
+  cashMovements CashMovement[]
 
   @@unique([storeId, code], map: "Terminal_storeId_code_key")
   @@index([storeId], map: "Terminal_storeId_idx")
@@ -129,8 +428,16 @@ model User {
   loginAttempts       LoginAttempt[]
 
   storeUsers StoreUser[]
-  shifts     Shift[]
-  sales      Sale[]
+  businessUsers BusinessUser[]
+  shifts     Shift[]       @relation("ShiftUser")
+  closedShifts Shift[]     @relation("ShiftClosedBy")
+  sales      Sale[]        @relation("SaleUser")
+  cancelledSales Sale[]    @relation("SaleCancelledBy")
+  cashMovements CashMovement[]
+  inventoryMovements InventoryMovement[]
+  creditEntries CreditLedgerEntry[] @relation("CreditCreatedBy")
+  saleReturnsCashier SaleReturn[] @relation("SaleReturnCashier")
+  saleReturnsSupervisor SaleReturn[] @relation("SaleReturnSupervisor")
 
   auditEvents            AuditEvent[] @relation("audit_actor")
   auditEventsImpersonate AuditEvent[] @relation("audit_impersonator")
@@ -266,6 +573,7 @@ model LoginAttempt {
 
 model Shift {
   id         Int        @id @default(autoincrement())
+  businessId Int?
   storeId    Int
   terminalId Int
   userId     Int
@@ -278,36 +586,285 @@ model Shift {
   /// Cantidades por denominacion (CLP): clave valor en pesos ej. "20000", valor cantidad entera
   openingDenominationsJson Json?
   closingCashAmount Decimal? @db.Decimal(12, 2)
+  expectedCash Decimal? @db.Decimal(12, 2)
+  countedCash Decimal? @db.Decimal(12, 2)
+  differenceCash Decimal? @db.Decimal(12, 2)
+  closedByUserId Int?
+  extendedUntil DateTime?
+  // Llave de apertura activa por terminal: se iguala a terminalId solo mientras OPEN.
+  activeTerminalId Int? @unique(map: "Shift_activeTerminalId_key")
 
+  business Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
   store    Store    @relation(fields: [storeId], references: [id], onDelete: Restrict)
   terminal Terminal @relation(fields: [terminalId], references: [id], onDelete: Restrict)
-  user     User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  user     User     @relation("ShiftUser", fields: [userId], references: [id], onDelete: Restrict)
+  closedBy User?    @relation("ShiftClosedBy", fields: [closedByUserId], references: [id], onDelete: SetNull)
 
   auditEvents     AuditEvent[]
   authorizations  ActionAuthorization[]
   authSessions    AuthSession[]
   sales           Sale[]
+  cashMovements   CashMovement[]
+  inventoryMovements InventoryMovement[]
 
+  @@index([businessId, storeId], map: "Shift_business_store_idx")
   @@index([storeId, openedAt], map: "Shift_storeId_openedAt_idx")
   @@index([userId, openedAt], map: "Shift_userId_openedAt_idx")
   @@index([terminalId, openedAt], map: "Shift_terminalId_openedAt_idx")
   @@map("shift")
 }
 
+model CashMovement {
+  id              Int              @id @default(autoincrement())
+  businessId      Int?
+  storeId         Int
+  terminalId      Int?
+  shiftId         Int?
+  userId          Int
+  type            CashMovementType
+  amount          Decimal          @db.Decimal(12, 2)
+  reason          String           @db.VarChar(200)
+  authorizationId Int?
+  saleId          Int?
+  saleReturnId    Int?
+  creditEntryId   Int?
+  clientMutationId String? @unique @db.VarChar(80)
+  createdAt       DateTime         @default(now())
+
+  business      Business?          @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store         Store              @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  terminal      Terminal?          @relation(fields: [terminalId], references: [id], onDelete: SetNull)
+  shift         Shift?             @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  user          User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  authorization ActionAuthorization? @relation(fields: [authorizationId], references: [id], onDelete: SetNull)
+  sale          Sale?              @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  saleReturn    SaleReturn?        @relation(fields: [saleReturnId], references: [id], onDelete: SetNull)
+  creditEntry   CreditLedgerEntry? @relation(fields: [creditEntryId], references: [id], onDelete: SetNull)
+
+  @@index([shiftId, createdAt], map: "CashMovement_shift_created_idx")
+  @@index([storeId, createdAt], map: "CashMovement_store_created_idx")
+  @@map("cash_movement")
+}
+
 model Sale {
   id            Int           @id @default(autoincrement())
+  businessId    Int?
+  storeId       Int?
+  terminalId    Int?
   shiftId       Int
   userId        Int?
+  customerId    Int?
+  folio         Int?
+  status        SaleStatus    @default(COMPLETED)
+  source        SaleSource    @default(ONLINE)
+  clientMutationId String?    @unique(map: "Sale_clientMutationId_key") @db.VarChar(80)
+  // Campos legacy temporales hasta el Bloque 2: el detalle real va en SaleItem/SalePayment.
   totalAmount   Decimal       @db.Decimal(12, 2)
   paymentMethod PaymentMethod
+  subtotalNet   Decimal?      @db.Decimal(12, 2)
+  exemptAmount  Decimal       @default(0.00) @db.Decimal(12, 2)
+  taxAmount     Decimal       @default(0.00) @db.Decimal(12, 2)
+  discountAmount Decimal     @default(0.00) @db.Decimal(12, 2)
+  paidAmount    Decimal?      @db.Decimal(12, 2)
+  balanceAmount Decimal       @default(0.00) @db.Decimal(12, 2)
+  completedAt   DateTime?
+  cancelledAt   DateTime?
+  cancelledByUserId Int?
+  cancellationReason String?  @db.VarChar(255)
   createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
-  shift Shift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
-  user  User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  business  Business? @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store     Store?    @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  terminal  Terminal? @relation(fields: [terminalId], references: [id], onDelete: SetNull)
+  shift     Shift     @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  user      User?     @relation("SaleUser", fields: [userId], references: [id], onDelete: SetNull)
+  cancelledBy User?   @relation("SaleCancelledBy", fields: [cancelledByUserId], references: [id], onDelete: SetNull)
+  customer  Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict)
 
+  items     SaleItem[]
+  payments  SalePayment[]
+  returns   SaleReturn[]
+  inventoryMovements InventoryMovement[]
+  creditCharges CreditLedgerEntry[] @relation("CreditChargeSale")
+  creditApplied CreditLedgerEntry[] @relation("CreditAppliedSale")
+  cashMovements CashMovement[]
+  fiscalDocuments FiscalDocument[]
+
+  @@unique([storeId, folio], map: "Sale_store_folio_key")
+  @@index([businessId, storeId], map: "Sale_business_store_idx")
   @@index([shiftId], map: "Sale_shiftId_idx")
   @@index([shiftId, createdAt], map: "Sale_shiftId_createdAt_idx")
+  @@index([storeId, status, createdAt], map: "Sale_store_status_created_idx")
+  @@index([customerId], map: "Sale_customerId_idx")
   @@map("sale")
+}
+
+model SaleItem {
+  id              Int           @id @default(autoincrement())
+  saleId          Int
+  storeProductId  Int?
+  productId       Int?
+  productCode     String?       @db.VarChar(80)
+  productName     String        @db.VarChar(160)
+  quantity        Decimal       @db.Decimal(14, 3)
+  unitPrice       Decimal       @db.Decimal(12, 2)
+  netUnitPrice    Decimal       @default(0.00) @db.Decimal(12, 2)
+  taxUnitAmount   Decimal       @default(0.00) @db.Decimal(12, 2)
+  taxExempt       Boolean       @default(false)
+  costUnit        Decimal       @default(0.00) @db.Decimal(12, 2)
+  discountAmount  Decimal       @default(0.00) @db.Decimal(12, 2)
+  priceRule       PriceRuleType @default(NORMAL)
+  returnedQuantity Decimal      @default(0.000) @db.Decimal(14, 3)
+  createdAt       DateTime      @default(now())
+
+  sale         Sale          @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  storeProduct StoreProduct? @relation(fields: [storeProductId], references: [id], onDelete: SetNull)
+  product      Product?      @relation(fields: [productId], references: [id], onDelete: SetNull)
+  returnItems  SaleReturnItem[]
+
+  @@index([saleId], map: "SaleItem_saleId_idx")
+  @@index([productId], map: "SaleItem_productId_idx")
+  @@map("sale_item")
+}
+
+model SalePayment {
+  id              Int           @id @default(autoincrement())
+  saleId          Int
+  method          PaymentMethod
+  amount          Decimal       @db.Decimal(12, 2)
+  comment         String?       @db.VarChar(200)
+  reference       String?       @db.VarChar(80)
+  authorizationId Int?
+  createdAt       DateTime      @default(now())
+
+  sale          Sale                 @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  authorization ActionAuthorization? @relation(fields: [authorizationId], references: [id], onDelete: SetNull)
+
+  @@index([saleId, method], map: "SalePayment_sale_method_idx")
+  @@map("sale_payment")
+}
+
+model SaleReturn {
+  id                  Int          @id @default(autoincrement())
+  businessId          Int?
+  storeId             Int?
+  saleId              Int
+  cashierUserId       Int
+  supervisorUserId    Int?
+  authorizationId     Int?
+  reason              String       @db.VarChar(255)
+  refundMethod        RefundMethod?
+  totalAmount         Decimal      @default(0.00) @db.Decimal(12, 2)
+  createdAt           DateTime     @default(now())
+
+  business     Business?          @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store        Store?             @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sale         Sale               @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  cashier      User               @relation("SaleReturnCashier", fields: [cashierUserId], references: [id], onDelete: Restrict)
+  supervisor   User?              @relation("SaleReturnSupervisor", fields: [supervisorUserId], references: [id], onDelete: SetNull)
+  authorization ActionAuthorization? @relation(fields: [authorizationId], references: [id], onDelete: SetNull)
+
+  items              SaleReturnItem[]
+  inventoryMovements InventoryMovement[]
+  cashMovements      CashMovement[]
+  fiscalDocuments    FiscalDocument[]
+
+  @@index([saleId, createdAt], map: "SaleReturn_sale_created_idx")
+  @@map("sale_return")
+}
+
+model SaleReturnItem {
+  id             Int     @id @default(autoincrement())
+  saleReturnId   Int
+  saleItemId     Int
+  productId      Int?
+  productCode    String? @db.VarChar(80)
+  productName    String  @db.VarChar(160)
+  quantity       Decimal @db.Decimal(14, 3)
+  unitPrice      Decimal @db.Decimal(12, 2)
+  netUnitPrice   Decimal @default(0.00) @db.Decimal(12, 2)
+  taxUnitAmount  Decimal @default(0.00) @db.Decimal(12, 2)
+  costUnit       Decimal @default(0.00) @db.Decimal(12, 2)
+  createdAt      DateTime @default(now())
+
+  saleReturn SaleReturn @relation(fields: [saleReturnId], references: [id], onDelete: Cascade)
+  saleItem   SaleItem   @relation(fields: [saleItemId], references: [id], onDelete: Restrict)
+  product    Product?   @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([saleReturnId], map: "SaleReturnItem_return_idx")
+  @@index([saleItemId], map: "SaleReturnItem_saleItem_idx")
+  @@map("sale_return_item")
+}
+
+model InventoryMovement {
+  id              Int                   @id @default(autoincrement())
+  businessId      Int?
+  storeId         Int
+  storeProductId  Int?
+  productId       Int?
+  type            InventoryMovementType
+  quantity        Decimal               @db.Decimal(14, 3)
+  stockBefore     Decimal               @db.Decimal(14, 3)
+  stockAfter      Decimal               @db.Decimal(14, 3)
+  unitCost        Decimal               @default(0.00) @db.Decimal(12, 2)
+  referenceType   String?               @db.VarChar(40)
+  referenceId     Int?
+  userId          Int?
+  shiftId         Int?
+  saleId          Int?
+  saleReturnId    Int?
+  notes           String?               @db.VarChar(255)
+  createdAt       DateTime              @default(now())
+
+  business     Business?     @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store        Store         @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  storeProduct StoreProduct? @relation(fields: [storeProductId], references: [id], onDelete: SetNull)
+  product      Product?      @relation(fields: [productId], references: [id], onDelete: SetNull)
+  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  shift        Shift?        @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  sale         Sale?         @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  saleReturn   SaleReturn?   @relation(fields: [saleReturnId], references: [id], onDelete: SetNull)
+
+  @@index([storeId, productId, createdAt], map: "InventoryMovement_store_product_created_idx")
+  @@index([storeProductId, createdAt], map: "InventoryMovement_storeProduct_created_idx")
+  @@index([referenceType, referenceId], map: "InventoryMovement_reference_idx")
+  @@map("inventory_movement")
+}
+
+model FiscalDocument {
+  id                Int                  @id @default(autoincrement())
+  businessId        Int?
+  storeId           Int?
+  saleId            Int?
+  saleReturnId      Int?
+  relatedDocumentId Int?
+  type              FiscalDocumentType
+  status            FiscalDocumentStatus @default(PENDING)
+  folioSii          String?              @db.VarChar(80)
+  receiverRut       String?              @db.VarChar(20)
+  receiverName      String?              @db.VarChar(160)
+  subtotalNet       Decimal              @default(0.00) @db.Decimal(12, 2)
+  exemptAmount      Decimal              @default(0.00) @db.Decimal(12, 2)
+  taxAmount         Decimal              @default(0.00) @db.Decimal(12, 2)
+  totalAmount       Decimal              @default(0.00) @db.Decimal(12, 2)
+  xmlContent        String?              @db.Text
+  pdfUrl            String?              @db.VarChar(500)
+  issuedAt          DateTime?
+  cancelledAt       DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  business        Business?       @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  store           Store?          @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  sale            Sale?           @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  saleReturn      SaleReturn?     @relation(fields: [saleReturnId], references: [id], onDelete: SetNull)
+  relatedDocument FiscalDocument? @relation("FiscalRelated", fields: [relatedDocumentId], references: [id], onDelete: SetNull)
+  relatedTo       FiscalDocument[] @relation("FiscalRelated")
+
+  @@index([saleId, type], map: "FiscalDocument_sale_type_idx")
+  @@index([status, createdAt], map: "FiscalDocument_status_created_idx")
+  @@map("fiscal_document")
 }
 
 model ActionAuthorization {
@@ -331,6 +888,10 @@ model ActionAuthorization {
   requestedBy User  @relation("auth_requested_by", fields: [requestedByUserId], references: [id], onDelete: Restrict)
   approvedBy  User? @relation("auth_approved_by", fields: [authorizedByUserId], references: [id], onDelete: Restrict)
   shift       Shift? @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+
+  cashMovements CashMovement[]
+  salePayments  SalePayment[]
+  saleReturns   SaleReturn[]
 
   @@index([requestedByUserId, requestedAt], map: "ActionAuthorization_requestedByUserId_requestedAt_idx")
   @@index([status, requestedAt], map: "ActionAuthorization_status_requestedAt_idx")
@@ -380,4 +941,12 @@ model AuditEventField {
 
   @@index([auditEventId], map: "AuditEventField_auditEventId_idx")
   @@map("audit_event_field")
+}
+
+model AppSetting {
+  id    Int    @id @default(autoincrement())
+  key   String @unique(map: "AppSetting_key_key") @db.VarChar(120)
+  value String @db.VarChar(255)
+
+  @@map("app_setting")
 }

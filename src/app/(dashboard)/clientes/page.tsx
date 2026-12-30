@@ -1,15 +1,42 @@
 "use client";
+import { enqueueSale, syncQueuedSalesNow } from "@/lib/offline-queue";
 
 import { useMemo, useState, useEffect } from "react";
 import { Plus, Search, Edit2, Trash2, Users, Receipt, X, AlertTriangle } from "lucide-react";
+
+type FiscalProfile = {
+  rut: string | null;
+  legalName: string | null;
+  businessSector: string | null;
+  address: string | null;
+  commune: string | null;
+  city: string | null;
+  email: string | null;
+};
 
 type Customer = {
   id: number;
   rut: string | null;
   name: string;
+  email: string | null;
   phone: string | null;
   credit: string;
+  balance?: string;
+  creditLimit: string | null;
+  fiscalProfile?: FiscalProfile | null;
 };
+
+type LedgerEntry = {
+  id: number;
+  type: string;
+  amount: string;
+  balanceAfter: string;
+  createdAt: string;
+  notes: string | null;
+  sale: { id: number; folio: number | null; totalAmount: string; status: string } | null;
+};
+
+type CustomerDetail = Customer & { creditEntries?: LedgerEntry[] };
 
 export default function ClientesPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -21,8 +48,27 @@ export default function ClientesPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
-  const emptyForm = useMemo(() => ({ name: "", rut: "", phone: "", credit: "0" }), []);
+  const emptyForm = useMemo(() => ({
+      name: "",
+      rut: "",
+      phone: "",
+      email: "",
+      creditLimit: "",
+      fiscalRut: "",
+      fiscalLegalName: "",
+      fiscalBusinessSector: "",
+      fiscalAddress: "",
+      fiscalCommune: "",
+      fiscalCity: "",
+      fiscalEmail: "",
+    }), []);
   const [formData, setFormData] = useState(emptyForm);
+  const [detailCustomer, setDetailCustomer] = useState<CustomerDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [abonoAmount, setAbonoAmount] = useState("");
+  const [abonoSaleId, setAbonoSaleId] = useState("general");
+  const [abonoNotes, setAbonoNotes] = useState("");
+  const [abonoSaving, setAbonoSaving] = useState(false);
 
   // Confirmación de eliminación
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -66,7 +112,15 @@ export default function ClientesPage() {
       name: customer.name,
       rut: customer.rut ?? "",
       phone: customer.phone ?? "",
-      credit: customer.credit,
+      email: customer.email ?? "",
+      creditLimit: customer.creditLimit ?? "",
+      fiscalRut: customer.fiscalProfile?.rut ?? "",
+      fiscalLegalName: customer.fiscalProfile?.legalName ?? "",
+      fiscalBusinessSector: customer.fiscalProfile?.businessSector ?? "",
+      fiscalAddress: customer.fiscalProfile?.address ?? "",
+      fiscalCommune: customer.fiscalProfile?.commune ?? "",
+      fiscalCity: customer.fiscalProfile?.city ?? "",
+      fiscalEmail: customer.fiscalProfile?.email ?? "",
     });
     setFormError("");
     setShowModal(true);
@@ -85,13 +139,31 @@ export default function ClientesPage() {
       setSaving(true);
       setFormError("");
 
+      const fiscalProfile = {
+        rut: formData.fiscalRut.trim() || null,
+        legalName: formData.fiscalLegalName.trim() || null,
+        businessSector: formData.fiscalBusinessSector.trim() || null,
+        address: formData.fiscalAddress.trim() || null,
+        commune: formData.fiscalCommune.trim() || null,
+        city: formData.fiscalCity.trim() || null,
+        email: formData.fiscalEmail.trim() || null,
+      };
+      const hasFiscal = Object.values(fiscalProfile).some(Boolean);
+      const payload = {
+        name: formData.name,
+        rut: formData.rut.trim() || null,
+        email: formData.email.trim() || null,
+        phone: formData.phone.trim() || null,
+        creditLimit: formData.creditLimit.trim() === "" ? null : Number(formData.creditLimit),
+        ...(hasFiscal ? { fiscalProfile } : {}),
+      };
       const url = editingCustomer ? `/api/clientes/${editingCustomer.id}` : "/api/clientes";
       const method = editingCustomer ? "PUT" : "POST";
 
       const res = await fetch(url, {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
@@ -110,7 +182,113 @@ export default function ClientesPage() {
     }
   };
 
-  const handleDelete = async (id: number) => {
+  // Estado de cuenta: trae el detalle con entradas del libro de crédito.
+  const openDetail = async (customer: Customer) => {
+    setDetailCustomer(customer);
+    setDetailLoading(true);
+    setAbonoAmount("");
+    setAbonoSaleId("general");
+    setAbonoNotes("");
+    try {
+      const res = await fetch(`/api/clientes/${customer.id}`);
+      if (!res.ok) throw new Error("Error al cargar el estado de cuenta");
+      const data = (await res.json()) as CustomerDetail;
+      setDetailCustomer(data);
+    } catch (error) {
+      console.error(error);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  // Abono: a un ticket específico (appliedSaleId) o general (applyToAll).
+    useEffect(() => {
+    const run = () => {
+      void syncQueuedSalesNow()
+        .then((n) => {
+          if (n > 0) fetchCustomers();
+        })
+        .catch(() => undefined);
+    };
+    run();
+    window.addEventListener("online", run);
+    return () => window.removeEventListener("online", run);
+  }, [fetchCustomers]);
+
+  const submitAbono = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailCustomer) return;
+    const amount = Number(abonoAmount.replace(",", "."));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setFormError("Ingresa un monto de abono válido mayor que cero.");
+      return;
+    }
+    setAbonoSaving(true);
+    setFormError("");
+    const clientMutationId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      const body: Record<string, unknown> = {
+        clientMutationId,
+        amount,
+        notes: abonoNotes.trim() || undefined,
+      };
+      if (abonoSaleId === "general") {
+        body.applyToAll = true;
+      } else {
+        body.appliedSaleId = Number(abonoSaleId);
+      }
+            if (!navigator.onLine) {
+        await enqueueSale({ ...body, clientMutationId, __endpoint: "abono", __customerId: detailCustomer.id }).catch(() => undefined);
+        setAbonoAmount("");
+        setFormError("Sin conexión: el abono quedó guardado para sincronizar.");
+        return;
+      }
+      const res = await fetch(`/api/clientes/${detailCustomer.id}/abonos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) {
+        throw new Error(typeof data.error === "string" ? data.error : "No se pudo registrar el abono");
+      }
+      await openDetail(detailCustomer);
+      fetchCustomers();
+    } catch (error) {
+      if (error instanceof TypeError) {
+        const retryPayload: Record<string, unknown> = { amount, clientMutationId, notes: abonoNotes.trim() || undefined };
+        if (abonoSaleId === "general") retryPayload.applyToAll = true;
+        else retryPayload.appliedSaleId = Number(abonoSaleId);
+        await enqueueSale({ ...retryPayload, __endpoint: "abono", __customerId: detailCustomer.id }).catch(() => undefined);
+        setAbonoAmount("");
+        setFormError("Sin conexión: el abono quedó guardado para sincronizar.");
+      } else {
+        setFormError(error instanceof Error ? error.message : "No se pudo registrar el abono");
+      }
+    } finally {
+      setAbonoSaving(false);
+    }
+  };
+
+    const printAbono = async (entryId: number) => {
+    try {
+      const res = await fetch("/api/impresion/abono", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entryId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : "No se pudo enviar el recibo a imprimir");
+      setFormError(typeof data.message === "string" ? data.message : "Recibo enviado a imprimir.");
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "No se pudo imprimir el recibo");
+    }
+  };
+
+const handleDelete = async (id: number) => {
     setDeleting(true);
     try {
       const res = await fetch(`/api/clientes/${id}`, { method: "DELETE" });
@@ -165,18 +343,19 @@ export default function ClientesPage() {
                 <th className="p-4 font-medium">RUT</th>
                 <th className="p-4 font-medium">Nombre</th>
                 <th className="p-4 font-medium">Teléfono</th>
-                <th className="p-4 font-medium">Crédito a Favor</th>
+                <th className="p-4 font-medium">Saldo por cobrar</th>
+                <th className="p-4 font-medium">Límite de crédito</th>
                 <th className="p-4 font-medium text-right">Acciones</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-slate-500">Cargando clientes...</td>
+                  <td colSpan={6} className="p-8 text-center text-slate-500">Cargando clientes...</td>
                 </tr>
               ) : filteredCustomers.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="p-8 text-center text-slate-500">
+                  <td colSpan={6} className="p-8 text-center text-slate-500">
                     {searchQuery ? "No se encontraron clientes con ese criterio." : "No hay clientes registrados."}
                   </td>
                 </tr>
@@ -191,9 +370,10 @@ export default function ClientesPage() {
                       {customer.name}
                     </td>
                     <td className="p-4 text-slate-600">{customer.phone || "-"}</td>
-                    <td className="p-4 font-semibold text-emerald-600">${customer.credit}</td>
+                    <td className={Number(customer.balance ?? customer.credit) > 0 ? "p-4 font-semibold text-amber-600" : "p-4 font-semibold text-emerald-600"}>${Number(customer.balance ?? customer.credit).toLocaleString("es-CL")}</td>
+                    <td className="p-4 text-slate-500">{customer.creditLimit != null ? `$${Number(customer.creditLimit).toLocaleString("es-CL")}` : "Sin límite"}</td>
                     <td className="p-4 text-right">
-                      <button className="p-2 text-slate-400 hover:text-green-600 transition-colors" title="Ver Historial de Compras">
+                      <button onClick={() => void openDetail(customer)} className="p-2 text-slate-400 hover:text-green-600 transition-colors" title="Ver estado de cuenta">
                         <Receipt className="w-4 h-4" />
                       </button>
                       <button
@@ -269,15 +449,62 @@ export default function ClientesPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-1">Crédito Inicial</label>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Correo</label>
                   <input
-                    type="number"
-                    value={formData.credit}
-                    onChange={(e) => setFormData({ ...formData, credit: e.target.value })}
+                    type="email"
+                    value={formData.email}
+                    onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
-                    step="1"
-                    min="0"
+                    placeholder="correo@ejemplo.cl"
                   />
+                </div>
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Límite de crédito</label>
+                <input
+                  type="number"
+                  value={formData.creditLimit}
+                  onChange={(e) => setFormData({ ...formData, creditLimit: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
+                  step="1"
+                  min="0"
+                  placeholder="Vacío = sin límite (solo avisa si se supera)"
+                />
+                <p className="text-xs text-slate-400 mt-1">El saldo por cobrar no se edita aquí: se mueve con las ventas a crédito y los abonos.</p>
+              </div>
+              <div className="border-t border-slate-200 pt-4 space-y-3">
+                <p className="text-sm font-semibold text-slate-700">Datos fiscales opcionales (para facturar)</p>
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">RUT fiscal</label>
+                    <input type="text" value={formData.fiscalRut} onChange={(e) => setFormData({ ...formData, fiscalRut: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" placeholder="76.123.456-7" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">Razón social</label>
+                    <input type="text" value={formData.fiscalLegalName} onChange={(e) => setFormData({ ...formData, fiscalLegalName: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Giro</label>
+                  <input type="text" value={formData.fiscalBusinessSector} onChange={(e) => setFormData({ ...formData, fiscalBusinessSector: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Dirección</label>
+                  <input type="text" value={formData.fiscalAddress} onChange={(e) => setFormData({ ...formData, fiscalAddress: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
+                </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">Comuna</label>
+                    <input type="text" value={formData.fiscalCommune} onChange={(e) => setFormData({ ...formData, fiscalCommune: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">Ciudad</label>
+                    <input type="text" value={formData.fiscalCity} onChange={(e) => setFormData({ ...formData, fiscalCity: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1">Correo fiscal</label>
+                  <input type="email" value={formData.fiscalEmail} onChange={(e) => setFormData({ ...formData, fiscalEmail: e.target.value })} className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none" />
                 </div>
               </div>
               <div className="pt-4 flex gap-3 justify-end">
@@ -304,6 +531,164 @@ export default function ClientesPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {detailCustomer !== null && (
+        <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50 overflow-y-auto">
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-2xl overflow-hidden my-8">
+            <div className="p-6 border-b border-slate-200 flex items-start justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-slate-800">Estado de cuenta</h3>
+                <p className="text-sm text-slate-500">
+                  {detailCustomer.name}
+                  {detailCustomer.rut ? ` · RUT ${detailCustomer.rut}` : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailCustomer(null);
+                  setDetailLoading(false);
+                }}
+                className="p-2 text-slate-400 hover:text-slate-700 transition-colors"
+                title="Cerrar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-sm">
+                <div className="bg-slate-50 rounded-lg p-4">
+                  <p className="text-slate-500">Saldo por cobrar</p>
+                  <p className="text-lg font-bold text-slate-800">
+                    ${Number(detailCustomer.balance ?? detailCustomer.credit ?? 0).toLocaleString("es-CL")}
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-lg p-4">
+                  <p className="text-slate-500">Límite de crédito</p>
+                  <p className="text-lg font-bold text-slate-800">
+                    {detailCustomer.creditLimit != null
+                      ? `$${Number(detailCustomer.creditLimit).toLocaleString("es-CL")}`
+                      : "Sin límite"}
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-lg p-4">
+                  <p className="text-slate-500">Contacto</p>
+                  <p className="font-semibold text-slate-800 break-words">
+                    {detailCustomer.email || detailCustomer.phone || "-"}
+                  </p>
+                </div>
+              </div>
+
+              {detailLoading ? (
+                <p className="text-slate-500 text-sm">Cargando movimientos...</p>
+              ) : !detailCustomer.creditEntries || detailCustomer.creditEntries.length === 0 ? (
+                <p className="text-slate-500 text-sm">Este cliente no tiene movimientos de crédito.</p>
+              ) : (
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                  {detailCustomer.creditEntries.map((entry) => {
+                    const amount = Number(entry.amount);
+                    return (
+                      <div key={entry.id} className="p-4 flex items-start justify-between gap-4">
+                        <div>
+                          <p className="font-medium text-slate-800 text-sm">
+                            {entry.type}
+                            {entry.sale ? ` · Ticket ${entry.sale.folio ?? entry.sale.id}` : ""}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            {new Date(entry.createdAt).toLocaleString("es-CL")}
+                            {entry.notes ? ` · ${entry.notes}` : ""}
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <p className={`font-bold ${amount > 0 ? "text-amber-600" : "text-emerald-600"}`}>
+                            {amount > 0 ? "+" : "−"}$
+                            {Math.abs(amount).toLocaleString("es-CL")}
+                          </p>
+                          <p className="text-xs text-slate-500">
+                            Saldo ${Number(entry.balanceAfter).toLocaleString("es-CL")}
+                          </p>
+{entry.type === "ABONO" && (
+  <button type="button" onClick={() => void printAbono(entry.id)} className="mt-1 text-xs px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700">
+    Imprimir recibo
+  </button>
+)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <form onSubmit={submitAbono} className="border-t border-slate-200 pt-4 space-y-4">
+                <h4 className="font-bold text-slate-800">Registrar abono</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Monto del abono *</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={abonoAmount}
+                      onChange={(e) => setAbonoAmount(e.target.value)}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      placeholder="0"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Aplicar a</label>
+                    <select
+                      value={abonoSaleId}
+                      onChange={(e) => setAbonoSaleId(e.target.value)}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                    >
+                      <option value="general">Todas las ventas pendientes (general)</option>
+                      {(detailCustomer.creditEntries ?? [])
+                        .filter((entry) => entry.type === "CARGO" && entry.sale)
+                        .map((entry) => (
+                          <option key={entry.id} value={entry.sale!.id}>
+                            Ticket {entry.sale!.folio ?? entry.sale!.id} — $
+                            {Number(entry.sale!.totalAmount).toLocaleString("es-CL")}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">Nota (opcional)</label>
+                  <input
+                    type="text"
+                    value={abonoNotes}
+                    onChange={(e) => setAbonoNotes(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    placeholder="Ej.: Pago en efectivo"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailCustomer(null);
+                      setDetailLoading(false);
+                    }}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Cerrar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={abonoSaving}
+                    className="px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {abonoSaving ? "Registrando..." : "Registrar abono"}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
       )}

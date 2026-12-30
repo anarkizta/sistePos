@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Clock, RefreshCw, Store, MonitorSmartphone } from "lucide-react";
 import OpeningDenominationsFields from "@/components/OpeningDenominationsFields";
+import PermissionPrompt from "@/components/PermissionPrompt";
+import { enqueueSale, syncQueuedSalesNow } from "@/lib/offline-queue";
 import {
   createEmptyOpeningQuantities,
   sumOpeningDenominations,
@@ -18,8 +20,36 @@ type ArqueoRes = {
   openingCash: number;
   salesCash: number;
   salesCard: number;
+  salesTransfer: number;
+  salesVale: number;
+  salesCredit: number;
+  cashMovementsNet: number;
   salesTotal: number;
   expectedCashInDrawer: number;
+};
+
+type CashMovementRow = {
+  id: number;
+  type: "ENTRADA" | "SALIDA";
+  amount: string;
+  reason: string;
+  createdAt: string;
+  user: { id: number; username: string; displayName: string } | null;
+};
+
+type SaleRow = {
+  id: number;
+  shiftId: number;
+  totalAmount: string;
+  paymentMethod: string;
+  createdAt: string;
+  user: { id: number; username: string; displayName: string } | null;
+};
+
+type SalesListRes = {
+  shift: { id: number; status: string };
+  sales: SaleRow[];
+  totals: { paymentMethod: string; count: number; totalAmount: string }[];
 };
 
 type ShiftDetail = {
@@ -33,6 +63,10 @@ type ShiftDetail = {
   openingCashAmount: string;
   openingDenominationsJson?: Record<string, number> | null;
   closingCashAmount: string | null;
+  expectedCash: string | null;
+  countedCash: string | null;
+  differenceCash: string | null;
+  extendedUntil: string | null;
   user: { displayName: string; username: string };
   terminal: { code: string; name: string };
   store: { code: string; name: string };
@@ -51,6 +85,21 @@ export default function TurnosPage() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [arqueo, setArqueo] = useState<ArqueoRes | null>(null);
+  const [salesRes, setSalesRes] = useState<SalesListRes | null>(null);
+  const [movements, setMovements] = useState<CashMovementRow[]>([]);
+  const [movType, setMovType] = useState<"ENTRADA" | "SALIDA">("SALIDA");
+  const [movAmount, setMovAmount] = useState("");
+  const [movReason, setMovReason] = useState("");
+  const [movRequiresAuth, setMovRequiresAuth] = useState(false);
+  const [extendUntil, setExtendUntil] = useState("");
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [pendingMovement, setPendingMovement] = useState<{
+    shiftId: number;
+    type: "ENTRADA" | "SALIDA";
+    amount: number;
+    reason: string;
+  } | null>(null);
+  const [pendingReopenId, setPendingReopenId] = useState<number | null>(null);
 
   const terminals = useMemo(() => {
     const s = stores.find((x) => x.id === storeId);
@@ -113,6 +162,15 @@ export default function TurnosPage() {
   }, [loadStores]);
 
   useEffect(() => {
+    fetch("/api/configuracion/caja")
+      .then(async (r) => {
+        const data = await r.json();
+        if (r.ok) setMovRequiresAuth(Boolean(data.requiereAutorizacionMovimiento));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     refreshShift();
   }, [refreshShift]);
 
@@ -123,6 +181,8 @@ export default function TurnosPage() {
   useEffect(() => {
     if (!current?.id) {
       setArqueo(null);
+      setSalesRes(null);
+      setMovements([]);
       return;
     }
     let cancelled = false;
@@ -135,6 +195,28 @@ export default function TurnosPage() {
         else setArqueo(null);
       } catch {
         if (!cancelled) setArqueo(null);
+      }
+    })();
+    void (async () => {
+      try {
+        const r = await fetch(`/api/ventas?shiftId=${current.id}&limit=50`);
+        const data = await r.json();
+        if (cancelled) return;
+        if (r.ok) setSalesRes(data as SalesListRes);
+        else setSalesRes(null);
+      } catch {
+        if (!cancelled) setSalesRes(null);
+      }
+    })();
+    void (async () => {
+      try {
+        const r = await fetch(`/api/turnos/${current.id}/movimientos`);
+        const data = await r.json();
+        if (cancelled) return;
+        if (r.ok && Array.isArray(data)) setMovements(data as CashMovementRow[]);
+        else setMovements([]);
+      } catch {
+        if (!cancelled) setMovements([]);
       }
     })();
     return () => {
@@ -159,6 +241,192 @@ export default function TurnosPage() {
     }, 300);
     return () => clearTimeout(t);
   }, [storeId, terminalId]);
+
+  const fmtCLP = (v: number | string) => `$${Number(v).toLocaleString("es-CL")}`;
+
+  const refreshArqueoData = async (shiftId: number) => {
+    try {
+      const r = await fetch(`/api/turnos/${shiftId}/arqueo`);
+      const data = await r.json();
+      if (r.ok) setArqueo(data as ArqueoRes);
+    } catch {}
+    try {
+      const r = await fetch(`/api/turnos/${shiftId}/movimientos`);
+      const data = await r.json();
+      if (r.ok && Array.isArray(data)) setMovements(data as CashMovementRow[]);
+    } catch {}
+  };
+
+  const submitMovement = async (
+    payload: { shiftId: number; type: "ENTRADA" | "SALIDA"; amount: number; reason: string },
+    authorizationId?: number,
+  ) => {
+    setBusy(true);
+    setError(null);
+    const clientMutationId =
+      (payload as { clientMutationId?: string }).clientMutationId ??
+      (typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      await enqueueSale({
+        clientMutationId,
+        type: payload.type,
+        amount: payload.amount,
+        reason: payload.reason,
+        __endpoint: "movimiento",
+        __shiftId: payload.shiftId,
+      }).catch(() => undefined);
+      setMovAmount("");
+      setMovReason("");
+      setSuccessMsg("Sin conexión: el movimiento quedó guardado para sincronizar.");
+      setBusy(false);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/turnos/${payload.shiftId}/movimientos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: payload.type,
+          amount: payload.amount,
+          reason: payload.reason,
+          clientMutationId,
+          authorizationId: authorizationId ?? null,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 403 && data.supervisorRequired) {
+        setPendingMovement(payload);
+        setPromptOpen(true);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error ?? "No se pudo registrar el movimiento");
+      setMovAmount("");
+      setMovReason("");
+      setSuccessMsg("Movimiento de caja registrado.");
+      await refreshArqueoData(payload.shiftId);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        await enqueueSale({
+          clientMutationId,
+          type: payload.type,
+          amount: payload.amount,
+          reason: payload.reason,
+          __endpoint: "movimiento",
+          __shiftId: payload.shiftId,
+        }).catch(() => undefined);
+        setMovAmount("");
+        setMovReason("");
+        setSuccessMsg("Sin conexión: el movimiento quedó guardado para sincronizar.");
+      } else {
+        setError(err instanceof Error ? err.message : "Error");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMovimientoSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!current) return;
+    const amount = Number(movAmount.replace(",", "."));
+    if (!(amount > 0)) {
+      setError("Ingresa un monto mayor a $0 para el movimiento.");
+      return;
+    }
+    if (movReason.trim().length < 3) {
+      setError("Ingresa un motivo o comentario para el movimiento.");
+      return;
+    }
+    void submitMovement({
+      shiftId: current.id,
+      type: movType,
+      amount,
+      reason: movReason.trim(),
+    });
+  };
+
+    const printCorte = async (shiftId: number) => {
+    setError("");
+    try {
+      const res = await fetch("/api/impresion/corte", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shiftId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : "No se pudo enviar el corte a imprimir");
+      setSuccessMsg(typeof data.message === "string" ? data.message : "Corte enviado a imprimir.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo imprimir el corte");
+    }
+  };
+
+const reopenShift = async (shiftId: number, authorizationId?: number) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/turnos/${shiftId}/reabrir`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ authorizationId: authorizationId ?? null }),
+      });
+      const data = await res.json();
+      if (res.status === 403 && data.supervisorRequired) {
+        setPendingReopenId(shiftId);
+        setPromptOpen(true);
+        return;
+      }
+      if (!res.ok) throw new Error(data.error ?? "No se pudo reabrir el turno");
+      setSuccessMsg("Turno reabierto.");
+      refreshShift();
+      refreshList();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+    useEffect(() => {
+    const run = () => {
+      void syncQueuedSalesNow()
+        .then((n) => {
+          if (n > 0) {
+            setSuccessMsg("Movimientos guardados sincronizados.");
+            if (current?.id) void refreshArqueoData(current.id);
+          }
+        })
+        .catch(() => undefined);
+    };
+    run();
+    window.addEventListener("online", run);
+    return () => window.removeEventListener("online", run);
+  }, [current?.id]);
+
+const extenderTurno = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!current || !extendUntil) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/turnos/${current.id}/extender`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extendedUntil: new Date(extendUntil).toISOString() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "No se pudo extender el turno");
+      setSuccessMsg("Turno extendido.");
+      setExtendUntil("");
+      refreshShift();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const abrirTurno = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,6 +624,31 @@ export default function TurnosPage() {
                 <span className="text-slate-500">Fondo inicial:</span> $
                 {Number(current.openingCashAmount).toLocaleString("es-CL")}
               </p>
+              {current.extendedUntil && (
+                <p>
+                  <span className="text-slate-500">Extendido hasta:</span>{" "}
+                  {new Date(current.extendedUntil).toLocaleString("es-CL")}
+                </p>
+              )}
+              <div className="flex items-end gap-2">
+                <label className="block text-xs font-medium text-slate-600 flex-1">
+                  Extender turno hasta
+                  <input
+                    type="datetime-local"
+                    value={extendUntil}
+                    onChange={(e) => setExtendUntil(e.target.value)}
+                    className="mt-1 w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={busy || !extendUntil}
+                  onClick={extenderTurno}
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-sm font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Extender
+                </button>
+              </div>
               {(() => {
                 const j = current.openingDenominationsJson;
                 if (!j || typeof j !== "object") return null;
@@ -402,6 +695,25 @@ export default function TurnosPage() {
                     <div className="flex justify-between gap-2 text-slate-500">
                       <span>Ventas tarjeta (referencia, no van en caja)</span>
                       <span className="font-mono">${arqueo.salesCard.toLocaleString("es-CL")}</span>
+                    </div>
+                    <div className="flex justify-between gap-2 text-slate-500">
+                      <span>Transferencia (referencia)</span>
+                      <span className="font-mono">{fmtCLP(arqueo.salesTransfer ?? 0)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2 text-slate-500">
+                      <span>Vales (referencia)</span>
+                      <span className="font-mono">{fmtCLP(arqueo.salesVale ?? 0)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2 text-slate-500">
+                      <span>A crédito (no entra a caja)</span>
+                      <span className="font-mono">{fmtCLP(arqueo.salesCredit ?? 0)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2 text-slate-700">
+                      <span>Movimientos netos de caja</span>
+                      <span className="font-mono">
+                        {arqueo.cashMovementsNet >= 0 ? "+" : "−"}
+                        {fmtCLP(Math.abs(arqueo.cashMovementsNet ?? 0))}
+                      </span>
                     </div>
                     <div className="flex justify-between gap-2 pt-2 border-t border-slate-200 font-semibold text-slate-900">
                       <span>Efectivo esperado en caja</span>
@@ -456,6 +768,171 @@ export default function TurnosPage() {
                   usando la misma accion.
                 </p>
               </form>
+
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <p className="text-sm font-semibold text-slate-800">Movimientos de caja</p>
+                {movRequiresAuth && (
+                  <p className="text-xs text-amber-700">
+                    Estos movimientos requieren autorización de supervisor.
+                  </p>
+                )}
+                <form
+                  onSubmit={handleMovimientoSubmit}
+                  className="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end"
+                >
+                  <label className="block text-xs font-medium text-slate-600">
+                    Tipo
+                    <select
+                      value={movType}
+                      onChange={(e) => setMovType(e.target.value as "ENTRADA" | "SALIDA")}
+                      className="mt-1 w-full border border-slate-300 rounded-lg px-2 py-2 text-sm"
+                    >
+                      <option value="SALIDA">Salida</option>
+                      <option value="ENTRADA">Entrada</option>
+                    </select>
+                  </label>
+                  <label className="block text-xs font-medium text-slate-600">
+                    Monto
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={movAmount}
+                      onChange={(e) => setMovAmount(e.target.value)}
+                      placeholder="$"
+                      className="mt-1 w-full border border-slate-300 rounded-lg px-2 py-2 text-sm"
+                    />
+                  </label>
+                  <label className="block text-xs font-medium text-slate-600">
+                    Motivo
+                    <input
+                      type="text"
+                      value={movReason}
+                      onChange={(e) => setMovReason(e.target.value)}
+                      placeholder="Ej: pago a proveedor"
+                      className="mt-1 w-full border border-slate-300 rounded-lg px-2 py-2 text-sm"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="px-3 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Registrar
+                  </button>
+                </form>
+                {movements.length > 0 ? (
+                  <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white text-xs">
+                    {movements.map((m) => (
+                      <li key={m.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                        <span>
+                          <span
+                            className={`font-semibold ${m.type === "ENTRADA" ? "text-emerald-700" : "text-red-700"}`}
+                          >
+                            {m.type}
+                          </span>{" "}
+                          <span className="text-slate-600">{m.reason}</span>
+                          <span className="text-slate-400">
+                            {" "}
+                            · {m.user?.displayName ?? ""} ·{" "}
+                            {new Date(m.createdAt).toLocaleTimeString("es-CL")}
+                          </span>
+                        </span>
+                        <span className="font-mono font-medium">
+                          {m.type === "ENTRADA" ? "+" : "−"}
+                          {fmtCLP(Math.abs(Number(m.amount ?? 0)))}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-slate-500">Sin movimientos registrados en este turno.</p>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-semibold text-slate-800">Ventas del turno</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!current?.id) return;
+                      fetch(`/api/ventas?shiftId=${current.id}&limit=50`)
+                        .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+                        .then(({ ok, d }) => setSalesRes(ok ? (d as SalesListRes) : null))
+                        .catch(() => setSalesRes(null));
+                    }}
+                    className="text-xs px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700"
+                  >
+                    Actualizar
+                  </button>
+                </div>
+
+                {salesRes ? (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                      {salesRes.totals.map((t) => (
+                        <div key={t.paymentMethod} className="rounded-lg border border-slate-200 bg-white p-2">
+                          <div className="text-slate-500">{t.paymentMethod}</div>
+                          <div className="font-mono font-semibold text-slate-800">
+                            ${Number(t.totalAmount).toLocaleString("es-CL")}
+                          </div>
+                          <div className="text-slate-400">{t.count} ventas</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 overflow-hidden">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 text-slate-600">
+                          <tr>
+                            <th className="text-left px-2 py-2">ID</th>
+                            <th className="text-left px-2 py-2">Hora</th>
+                            <th className="text-left px-2 py-2">Pago</th>
+                            <th className="text-right px-2 py-2">Total</th>
+                            <th className="text-right px-2 py-2">Ticket</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 bg-white">
+                          {salesRes.sales.map((s) => (
+                            <tr key={s.id} className="hover:bg-slate-50">
+                              <td className="px-2 py-2 font-mono">{s.id}</td>
+                              <td className="px-2 py-2">
+                                {new Date(s.createdAt).toLocaleTimeString("es-CL")}
+                              </td>
+                              <td className="px-2 py-2">{s.paymentMethod}</td>
+                              <td className="px-2 py-2 text-right font-mono">
+                                ${Number(s.totalAmount).toLocaleString("es-CL")}
+                              </td>
+                              <td className="px-2 py-2 text-right">
+                                <a
+                                  className="text-blue-700 hover:underline"
+                                  href={`/ticket/venta/${s.id}?autoprint=1`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  Imprimir
+                                </a>
+                              </td>
+                            </tr>
+                          ))}
+                          {salesRes.sales.length === 0 && (
+                            <tr>
+                              <td colSpan={5} className="px-3 py-6 text-center text-slate-500">
+                                Sin ventas registradas en este turno.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500">
+                    No se pudo cargar el listado de ventas (permiso o error de red).
+                  </p>
+                )}
+              </div>
             </div>
           ) : (
             <form onSubmit={abrirTurno} className="space-y-4">
@@ -492,6 +969,8 @@ export default function TurnosPage() {
                 <th className="p-3">Apertura</th>
                 <th className="p-3">Fondo ini.</th>
                 <th className="p-3">Cierre</th>
+                <th className="p-3">Diferencia</th>
+                <th className="p-3 text-right">Acción</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -518,11 +997,46 @@ export default function TurnosPage() {
                       ? `$${Number(s.closingCashAmount).toLocaleString("es-CL")}`
                       : "—"}
                   </td>
+                  <td className="p-3 font-mono">
+                    {s.differenceCash != null ? (
+                      <span
+                        className={
+                          Number(s.differenceCash) === 0
+                            ? "text-emerald-700"
+                            : Number(s.differenceCash) > 0
+                              ? "text-amber-700"
+                              : "text-red-700"
+                        }
+                      >
+                        {Number(s.differenceCash) > 0 ? "+" : ""}
+                        {fmtCLP(Number(s.differenceCash))}
+                      </span>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
+                  <td className="p-3 text-right">
+                                        <button type="button" disabled={busy} onClick={() => void printCorte(s.id)} className="text-xs px-2 py-1 mr-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 disabled:opacity-50">
+                      Corte
+                    </button>
+                    {s.status === "CLOSED" ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void reopenShift(s.id)}
+                        className="text-xs px-2 py-1 rounded-md border border-slate-200 hover:bg-slate-50 text-slate-700 disabled:opacity-50"
+                      >
+                        Reabrir
+                      </button>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
                 </tr>
               ))}
               {list.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="p-8 text-center text-slate-500">
+                  <td colSpan={9} className="p-8 text-center text-slate-500">
                     Sin registros.
                   </td>
                 </tr>
@@ -531,6 +1045,39 @@ export default function TurnosPage() {
           </table>
         </div>
       </div>
+
+      <PermissionPrompt
+        open={promptOpen}
+        requiredPermission="turno_arqueo"
+        context={
+          pendingMovement
+            ? {
+                origen: "movimiento_caja",
+                turnoId: pendingMovement.shiftId,
+                tipo: pendingMovement.type,
+                monto: pendingMovement.amount,
+              }
+            : pendingReopenId != null
+              ? { origen: "reapertura_turno", turnoId: pendingReopenId }
+              : {}
+        }
+        onClose={() => {
+          setPromptOpen(false);
+          setPendingMovement(null);
+          setPendingReopenId(null);
+        }}
+        onApproved={(authorizationId) => {
+          if (pendingMovement) {
+            const payload = pendingMovement;
+            setPendingMovement(null);
+            void submitMovement(payload, authorizationId);
+          } else if (pendingReopenId != null) {
+            const shiftId = pendingReopenId;
+            setPendingReopenId(null);
+            void reopenShift(shiftId, authorizationId);
+          }
+        }}
+      />
     </div>
   );
 }

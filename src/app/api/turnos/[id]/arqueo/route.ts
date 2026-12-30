@@ -49,7 +49,11 @@ export async function GET(_request: Request, { params }: Params) {
       openingCash: totals.openingCash,
       salesCash: totals.salesCash,
       salesCard: totals.salesCard,
+      salesTransfer: totals.salesTransfer,
+      salesVale: totals.salesVale,
+      salesCredit: totals.salesCredit,
       salesTotal: totals.salesTotal,
+      cashMovementsNet: totals.cashMovementsNet,
       expectedCashInDrawer: totals.expectedCashInDrawer,
     });
   } catch (error) {

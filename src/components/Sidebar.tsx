@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Home, Package, Users, ShoppingCart, Clock, UserCog } from "lucide-react";
+import { Home, Package, Users, ShoppingCart, Clock, UserCog, Layers, Boxes, BarChart3 } from "lucide-react";
 import LogoutButton from "@/components/LogoutButton";
 
 export default function Sidebar() {
@@ -7,6 +7,9 @@ export default function Sidebar() {
     { name: "Punto de Venta", icon: ShoppingCart, href: "/" },
     { name: "Turnos / Caja", icon: Clock, href: "/turnos" },
     { name: "Productos", icon: Package, href: "/productos" },
+    { name: "Inventario", icon: Boxes, href: "/inventario" },
+    { name: "Reportes", icon: BarChart3, href: "/reportes" },
+    { name: "Categorías", icon: Layers, href: "/categorias" },
     { name: "Clientes", icon: Users, href: "/clientes" },
     { name: "Usuarios", icon: UserCog, href: "/usuarios" },
   ];

@@ -1,20 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Lock, User as UserIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
 
-type User = {
-  id: number;
-  username: string;
-  displayName: string;
-};
 
 export default function LoginPage() {
   const router = useRouter();
-  const [users, setUsers] = useState<User[]>([]);
-  const [loadingUsers, setLoadingUsers] = useState(true);
-
+    
   const [username, setUsername] = useState("");
   const [credential, setCredential] = useState("");
   const [rememberSelection, setRememberSelection] = useState(true);
@@ -26,18 +19,6 @@ export default function LoginPage() {
   useEffect(() => {
     const saved = localStorage.getItem("sp_login_username");
     if (saved) setUsername(saved);
-  }, []);
-
-  useEffect(() => {
-    setLoadingUsers(true);
-    fetch("/api/usuarios")
-      .then(async (r) => {
-        if (!r.ok) throw new Error("No se pudieron cargar los usuarios");
-        return r.json();
-      })
-      .then((data) => setUsers(Array.isArray(data) ? data : []))
-      .catch(() => setUsers([]))
-      .finally(() => setLoadingUsers(false));
   }, []);
 
   useEffect(() => {
@@ -58,18 +39,14 @@ export default function LoginPage() {
     return () => clearTimeout(t);
   }, [username]);
 
-  const selectedUser = useMemo(
-    () => users.find((u) => u.username === username) ?? null,
-    [users, username],
-  );
-
+  
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     const u = username.trim();
     if (!u || !credential) {
-      setError("Selecciona un usuario e ingresa tu PIN/clave.");
+      setError("Ingresa tu usuario y tu PIN/clave.");
       return;
     }
 
@@ -168,29 +145,17 @@ export default function LoginPage() {
 
               <div className="relative">
                 <UserIcon className="h-4 w-4 text-slate-400 absolute left-3 top-3.5" />
-                <select
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  disabled={loadingUsers}
-                  className="w-full appearance-none rounded-xl bg-slate-950/40 border border-white/10 pl-10 pr-4 py-3 text-slate-100 outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  <option value="">
-                    {loadingUsers ? "Cargando usuarios..." : "Selecciona un usuario"}
-                  </option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.username}>
-                      {u.displayName} ({u.username})
-                    </option>
-                  ))}
-                </select>
+                <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="Usuario"
+                autoComplete="username"
+                className="w-full rounded-xl bg-slate-950/40 border border-white/10 pl-10 pr-4 py-3 text-white placeholder:text-slate-400 outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-400/30"
+              />
               </div>
 
-              {selectedUser && (
-                <p className="mt-2 text-xs text-slate-400">
-                  Acceso para: <span className="text-slate-200 font-semibold">{selectedUser.displayName}</span>
-                </p>
-              )}
-            </div>
+                          </div>
 
             <div>
               <label className="block text-sm font-medium text-slate-200 mb-2">
